@@ -1,0 +1,96 @@
+# Environment Variables
+.env
+.env.local
+.env.production
+.env.staging
+
+# API Keys and Secrets
+GEMINI_API_KEY
+
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+.Python
+build/
+develop-eggs/
+dist/
+downloads/
+eggs/
+.eggs/
+lib/
+lib64/
+parts/
+sdist/
+var/
+wheels/
+*.egg-info/
+.installed.cfg
+*.egg
+MANIFEST
+
+# Virtual Environment
+venv/
+env/
+ENV/
+.venv/
+.ENV/
+
+# UV (Python Package Manager)
+.uv/
+uv.lock
+
+# Jupyter Notebooks
+.ipynb_checkpoints
+*.ipynb
+
+# PyCharm
+.idea/
+
+# VSCode
+.vscode/
+
+# Node.js (for React frontend)
+expensify.ai/node_modules/
+expensify.ai/npm-debug.log*
+expensify.ai/yarn-debug.log*
+expensify.ai/yarn-error.log*
+expensify.ai/.pnpm-debug.log*
+expensify.ai/dist/
+expensify.ai/build/
+
+# Data Files (including all data)
+data/
+*.xlsx
+*.csv
+*.pdf
+*.parquet
+ABSOLUTE_TRUTH.xlsx
+Transactions_all.xlsx
+ABSOLUTE_TRUTH.numbers
+
+# macOS
+.DS_Store
+.DS_Store?
+._*
+.Spotlight-V100
+.Trashes
+ehthumbs.db
+Thumbs.db
+
+# Logs
+*.log
+logs/
+
+# Temporary files
+*.tmp
+*.temp
+temp/
+
+# Output directory
+output/
+
+# Backup files
+*.bak
+*.backup

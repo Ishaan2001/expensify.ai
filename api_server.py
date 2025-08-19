@@ -13,9 +13,11 @@ import uuid
 import pdfplumber
 from dateutil.parser import parse
 from PIL import Image
-from google import genai
-from google.genai import types
-from datetime import date
+import base64
+import io
+from datetime import date, datetime
+import random
+import hashlib
 
 # Load environment variables
 load_dotenv(override=True)
@@ -34,17 +36,24 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
-# Initialize Gemini API
-api_key = os.getenv('GEMINI_API_KEY')
-gemini = OpenAI(api_key=api_key, base_url="https://generativelanguage.googleapis.com/v1beta/openai/")
+# Initialize OpenAI API
+openai_api_key = os.getenv('OPENAI_API_KEY')
+openai_client = OpenAI(api_key=openai_api_key)
 
-# Configure Google Genai for receipt processing
-gemini_client = genai.Client()
-
-# Configure grounding tool for currency conversion
-grounding_tool = types.Tool(
-    google_search=types.GoogleSearch()
-)
+# Prompt variation utility to prevent API caching issues
+def add_prompt_variation(base_prompt: str) -> str:
+    """
+    Add dynamic elements to prompts to prevent API caching issues
+    """
+    timestamp = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    random_suffix = random.randint(1000, 9999)
+    
+    # Create a hash of the base prompt to maintain consistency while adding variation
+    prompt_hash = hashlib.md5(base_prompt.encode()).hexdigest()[:8]
+    
+    variation_suffix = f"[Processing Context: Session {prompt_hash}, Time: {timestamp}, ID: {random_suffix}, - To be ignored, use instructions below]\n\n"
+    
+    return variation_suffix + base_prompt
 
 # Pydantic models for AI categorization
 class expense(BaseModel):
@@ -87,18 +96,17 @@ def get_currency_conversion_rate(currency: str, date: str) -> float:
         if currency.upper() == 'INR':
             return 1.0  # No conversion needed for INR
             
-        currency_conversion_prompt = f"Please search online and get me the exchange rate for {currency} to INR for date - {date} this is in DD/MM/YY format, the exchange rate should be for this specific date only. If not found for that date use the nearest date's exchange rate. Output format should only be the exchange rate amount and nothing else, no preamble or fillers or punctuations, only the exchange rate amount"
+        base_prompt = f"Search online and find the exchange rate for {currency} to INR for the date {date} (DD/MM/YY format). If the exact date is not available, use the nearest available date. Return only the numerical exchange rate value, nothing else - no text, no punctuation, just the number."
+        currency_conversion_prompt = add_prompt_variation(base_prompt)
         
-        response_curr = gemini_client.models.generate_content(
-            model="gemini-2.5-pro",
-            contents=[currency_conversion_prompt],
-            config=types.GenerateContentConfig(
-                tools=[grounding_tool]
-            ),
+        response_curr = openai_client.chat.completions.create(
+            model="gpt-4o-search-preview",
+            messages=[{"role": "user", "content": currency_conversion_prompt}],
+            max_tokens=50,
         )
         
         # Extract the exchange rate from the response and remove commas
-        exchange_rate_str = response_curr.text.strip().replace(',', '')
+        exchange_rate_str = response_curr.choices[0].message.content.strip().replace(',', '')
         exchange_rate = float(exchange_rate_str)
         
         return exchange_rate
@@ -282,25 +290,26 @@ def process_splitwise_file(file_path: str) -> pd.DataFrame:
 
 def find_and_delete_in_paytm(trans, paytm):
     """Duplicate detection logic for Paytm transactions"""
-    prompt = "Help me match a given transaction of a splitwise expense from a list of transactions of paytm,"
-    prompt +=  " so that the expenses doesnt get double recorded. Transaction can or cannot match."
-    prompt += "#Instructions\n"
-    prompt += "- Use the columns of date, amount, transaction details, and inbuilt tags used by paytm to match expense. The inbuilt tags are many times false also, so give less weightage to that\n"
-    prompt += "- Mind it that date can or cannot match, for all cases - splitwise expense date >= paytm expense date, as first the transaction happens"
-    prompt += " and after that only a transaction is registered on splitwise\n"
-    prompt += "- Sometimes the amount can be rounded off like 219 will be made an even number like 220 or 218 for easy split between two, but rounding off will be for maximum 1 or 2 rs."
-    prompt += "#Example\n"
-    prompt += "A transaction of 215 rs on my debit card to zomato on 2nd June will match the expense of 215 rs on my splitwise with description being"
-    prompt += "Chicken tikka party. You have to smartly judge for close by date, category and description and ofcourse amount\n"
-    prompt += "#Output - Only return the uuid of the sbi transaction if matched and -1 if nothing matches, and nothing else, no fillers, no preamble or context"
-    prompt += f"\n#Splitwise transaction\nAmount: {trans.Cost}, Date: {trans.Date}, Description: {trans.Description}\n"
-    prompt += "Here are my paytm transaction list\n"
+    base_prompt = "Help me match a given transaction of a splitwise expense from a list of transactions of paytm,"
+    base_prompt +=  " so that the expenses doesnt get double recorded. Transaction can or cannot match."
+    base_prompt += "#Instructions\n"
+    base_prompt += "- Use the columns of date, amount, transaction details, and inbuilt tags used by paytm to match expense. The inbuilt tags are many times false also, so give less weightage to that\n"
+    base_prompt += "- Mind it that date can or cannot match, for all cases - splitwise expense date >= paytm expense date, as first the transaction happens"
+    base_prompt += " and after that only a transaction is registered on splitwise\n"
+    base_prompt += "- Sometimes the amount can be rounded off like 219 will be made an even number like 220 or 218 for easy split between two, but rounding off will be for maximum 1 or 2 rs."
+    base_prompt += "#Example\n"
+    base_prompt += "A transaction of 215 rs on my debit card to zomato on 2nd June will match the expense of 215 rs on my splitwise with description being"
+    base_prompt += "Chicken tikka party. You have to smartly judge for close by date, category and description and ofcourse amount\n"
+    base_prompt += "#Output - Only return the uuid of the sbi transaction if matched and -1 if nothing matches, and nothing else, no fillers, no preamble or context"
+    base_prompt += f"\n#Splitwise transaction\nAmount: {trans.Cost}, Date: {trans.Date}, Description: {trans.Description}\n"
+    base_prompt += "Here are my paytm transaction list\n"
 
     for trans_upi in paytm.iterrows():
-        prompt += f"UUID: {trans_upi[1].uuid}, Date: {trans_upi[1].datetime}, Description: Transaction Details - {trans_upi[1]['Transaction Details']}, Tags - {trans_upi[1]['Tags']},  Amount: {abs(trans_upi[1].Amount)}\n"
+        base_prompt += f"UUID: {trans_upi[1].uuid}, Date: {trans_upi[1].datetime}, Description: Transaction Details - {trans_upi[1]['Transaction Details']}, Tags - {trans_upi[1]['Tags']},  Amount: {abs(trans_upi[1].Amount)}\n"
     
+    prompt = add_prompt_variation(base_prompt)
     messages = [{"role":"user","content":prompt}]
-    response = gemini.chat.completions.create(model="gemini-2.5-flash", messages=messages)
+    response = openai_client.chat.completions.create(model="gpt-4o", messages=messages)
     answer = response.choices[0].message.content
 
     if str(answer) in paytm["uuid"].to_list():
@@ -314,25 +323,26 @@ def find_and_delete_in_paytm(trans, paytm):
 
 def find_and_delete_in_sbi(trans, sbi):
     """Duplicate detection logic for SBI transactions"""
-    prompt = "Help me match a given transaction of a splitwise expense from a list of transactions of credit card expenses,"
-    prompt +=  " so that the expenses doesnt get double recorded. Transaction can or cannot be matched."
-    prompt += "#Instructions\n"
-    prompt += "- Use the columns of date, amount, and description to match expense\n"
-    prompt += "- Mind it that date can or cannot match, for all cases - splitwise expense date >= sbi expense date, as first the transaction happens"
-    prompt += " and after that only a transaction is registered on splitwise\n"
-    prompt += "- Sometimes the amount can be rounded off like 219 will be made an even number like 220 or 218 for easy split between two, but rounding off will be for maximum 1 or 2 rs."
-    prompt += "#Example\n"
-    prompt += "A transaction of 215 rs on my debit card to zomato on 2nd June will match the expense of 215 rs on my splitwise with description being"
-    prompt += "Chicken tikka party. You have to smartly judge for close by date, category and description and ofcourse amount\n"
-    prompt += "#Output - Only return the uuid of the sbi transaction if matched and -1 if nothing matches, and nothing else, no fillers, no preamble or context"
-    prompt += f"\n#Splitwise transaction\nAmount: {trans.Cost}, Date: {trans.Date}, Description: {trans.Description}\n"
-    prompt += "Here are my sbi transaction list\n"
+    base_prompt = "Help me match a given transaction of a splitwise expense from a list of transactions of credit card expenses,"
+    base_prompt +=  " so that the expenses doesnt get double recorded. Transaction can or cannot be matched."
+    base_prompt += "#Instructions\n"
+    base_prompt += "- Use the columns of date, amount, and description to match expense\n"
+    base_prompt += "- Mind it that date can or cannot match, for all cases - splitwise expense date >= sbi expense date, as first the transaction happens"
+    base_prompt += " and after that only a transaction is registered on splitwise\n"
+    base_prompt += "- Sometimes the amount can be rounded off like 219 will be made an even number like 220 or 218 for easy split between two, but rounding off will be for maximum 1 or 2 rs."
+    base_prompt += "#Example\n"
+    base_prompt += "A transaction of 215 rs on my debit card to zomato on 2nd June will match the expense of 215 rs on my splitwise with description being"
+    base_prompt += "Chicken tikka party. You have to smartly judge for close by date, category and description and ofcourse amount\n"
+    base_prompt += "#Output - Only return the uuid of the sbi transaction if matched and -1 if nothing matches, and nothing else, no fillers, no preamble or context"
+    base_prompt += f"\n#Splitwise transaction\nAmount: {trans.Cost}, Date: {trans.Date}, Description: {trans.Description}\n"
+    base_prompt += "Here are my sbi transaction list\n"
 
     for trans_cc in sbi.iterrows():
-        prompt += f"UUID: {trans_cc[1].uuid}, Date: {trans_cc[1].Date}, Payment_made_to: {trans_cc[1].Description}, Amount: {trans_cc[1].Amount}\n"
+        base_prompt += f"UUID: {trans_cc[1].uuid}, Date: {trans_cc[1].Date}, Payment_made_to: {trans_cc[1].Description}, Amount: {trans_cc[1].Amount}\n"
     
+    prompt = add_prompt_variation(base_prompt)
     messages = [{"role":"user","content":prompt}]
-    response = gemini.chat.completions.create(model="gemini-2.5-flash", messages=messages)
+    response = openai_client.chat.completions.create(model="gpt-4o", messages=messages)
     answer = response.choices[0].message.content
 
     if str(answer) in sbi["uuid"].to_list():
@@ -506,8 +516,8 @@ async def process_files(
             for _, row in splt.iterrows():
                 splt_message += f"##Transaction{_+1}: UUID - {row['uuid']}, Date - {row['Date']},Description - {row['Description']}, Amount - {row['Cost']}\n"
 
-            splitwise_prompt = f"These below are my splitwise expenses, help me categorize them into 8 given buckets. "
-            splitwise_prompt += "\n##Buckets:\n\
+            base_splitwise_prompt = f"These below are my splitwise expenses, help me categorize them into 8 given buckets. "
+            base_splitwise_prompt += "\n##Buckets:\n\
 #Bucket1: Rent and Mandatory - This includes rent (sometimes security also if shifted to a new flat), electricity cost, garbage cost, househelp salary and wifi cost though wifi payment we sometimes do for 3 months or sometimes every month. \
 \n#Bucket2: Food and Groceries - This includes expenses related to food, groceries, medicines, or any other household items. All expenses incurred while ordering food from zomato, or swiggy or grocery ordering through the quick commerce apps or any other item bought for household etc goes here.\
 \n#Bucket3: Transport - All expenses related to internal transport in gurgaon or delhi goes here, including fuel cost for my bike and all cab/auto/moto services using apps like uber and rapido or metro payment etc \
@@ -516,18 +526,19 @@ async def process_files(
 \n#Bucket6: Shopping - If I buy anything out of my own will like clothes, accessories, gadgets etc using online or offline stores like amazon, myntra etc, then these payments are kept in this bucket\
 \n#Bucket7: Sports - This is for expenses incurred due to physical activity or court bookings etc. Some examples are gym payments, badminton court bookings etc.\
 \n#Bucket8: Miscellaneous - For all the expenses that cant be categorised in the above categories for which I will manually decide"
-            splitwise_prompt += "If you are unsure for the category bucket, put it in Miscellaneous category which means"
-            splitwise_prompt += "that you will ask me for the category. You will be given a list of transactions"
-            splitwise_prompt += 'and each transaction contains 3 values - uuid, description put up on splitwise'
-            splitwise_prompt += 'and amount. Here are the transactions -\n'
-            splitwise_prompt += f"{splt_message}"
-            splitwise_prompt += 'Please respond in the provided format only with uuid, category, and a one liner explanation'
-            splitwise_prompt += 'Bucket name which is category should only be one of the 8 buckets name provided and nothing else. Be careful as the bucket name should be consistent out of given buckets and nothing else. If you are unsure, put it in Miscellaneous category'
-            splitwise_prompt += "for why you categorized this into that specific bucket. I want only this in response and nothing"
-            splitwise_prompt += "else and no other prefillers or context setting information."
+            base_splitwise_prompt += "If you are unsure for the category bucket, put it in Miscellaneous category which means"
+            base_splitwise_prompt += "that you will ask me for the category. You will be given a list of transactions"
+            base_splitwise_prompt += 'and each transaction contains 3 values - uuid, description put up on splitwise'
+            base_splitwise_prompt += 'and amount. Here are the transactions -\n'
+            base_splitwise_prompt += f"{splt_message}"
+            base_splitwise_prompt += 'Please respond in the provided format only with uuid, category, and a one liner explanation'
+            base_splitwise_prompt += 'Bucket name which is category should only be one of the 8 buckets name provided and nothing else. Be careful as the bucket name should be consistent out of given buckets and nothing else. If you are unsure, put it in Miscellaneous category'
+            base_splitwise_prompt += "for why you categorized this into that specific bucket. I want only this in response and nothing"
+            base_splitwise_prompt += "else and no other prefillers or context setting information."
 
+            splitwise_prompt = add_prompt_variation(base_splitwise_prompt)
             messages = [{"role":"system","content":system_prompt},{"role":"user","content":splitwise_prompt}]
-            response = gemini.beta.chat.completions.parse(model="gemini-2.5-flash", messages=messages, response_format=expenses)
+            response = openai_client.beta.chat.completions.parse(model="gpt-4o", messages=messages, response_format=expenses)
 
             for expense in response.choices[0].message.parsed.response:
                 splt.loc[(splt["uuid"] == expense.uuid),"Category"] = expense.category
@@ -543,7 +554,7 @@ async def process_files(
             for _, row in paytm.iterrows():
                 paytm_transactions += f"- Transaction{_+1}: **UUID: {row['uuid']}**, **Datetime: {row['datetime']}**, **Amount: {row['Amount']}**, **Transaction Details: {row['Transaction Details']}**, **Remarks: {row['Remarks']}**, **Tags: {row['Tags']}** \n"
 
-            paytm_prompt = f"""Categorize these Paytm transactions into the appropriate buckets:
+            base_paytm_prompt = f"""Categorize these Paytm transactions into the appropriate buckets:
 
 ## EXPENSE BUCKETS:
 
@@ -600,8 +611,9 @@ Reason for chosing: [one-line explanation]
 - Focus on transaction details and context clues over auto-tags
 """
 
+            paytm_prompt = add_prompt_variation(base_paytm_prompt)
             messages = [{"role":"system","content":system_prompt},{"role":"user","content":paytm_prompt}]
-            response = gemini.beta.chat.completions.parse(model="gemini-2.5-pro", messages=messages, response_format=expenses)
+            response = openai_client.beta.chat.completions.parse(model="gpt-4o", messages=messages, response_format=expenses)
 
             for expense in response.choices[0].message.parsed.response:
                 paytm.loc[(paytm["uuid"] == expense.uuid),"Category"] = expense.category
@@ -613,8 +625,8 @@ Reason for chosing: [one-line explanation]
             for _, row in sbi.iterrows():
                 sbi_message += f"##Transaction{_+1}: UUID - {row['uuid']}, Date - {row['Date']}, Description - {row['Description']}, Amount - {row['Amount']}\n"
 
-            sbi_prompt = f"These below are my personal sbi credit card expenses, help me categorize them into 8 given buckets. "
-            sbi_prompt += "\n##Buckets:\n\
+            base_sbi_prompt = f"These below are my personal sbi credit card expenses, help me categorize them into 8 given buckets. "
+            base_sbi_prompt += "\n##Buckets:\n\
 #Bucket1: Rent and Mandatory - This includes rent (sometimes security also if shifted to a new flat), electricity cost, garbage cost, househelp salary and wifi cost though wifi payment we sometimes do for 3 months or sometimes every month. \
 \n#Bucket2: Food and Groceries - This includes expenses related to food, groceries, medicines, or any other household items. All expenses incurred while ordering food from zomato, or swiggy or grocery ordering through the quick commerce apps or any other item bought for household etc goes here.\
 \n#Bucket3: Transport - All expenses related to internal transport in gurgaon or delhi goes here, including fuel cost for my bike and all cab/auto/moto services using apps like uber and rapido or metro payment etc \
@@ -623,18 +635,19 @@ Reason for chosing: [one-line explanation]
 \n#Bucket6: Shopping - If I buy anything out of my own will like clothes, accessories, gadgets etc using online or offline stores like amazon, myntra etc, then these payments are kept in this bucket\
 \n#Bucket7: Sports - This is for expenses incurred due to physical activity or court bookings etc. Some examples are gym payments, badminton court bookings etc.\
 \n#Bucket8: Miscellaneous - For all the expenses that cant be categorised in the above categories for which I will manually decide"
-            sbi_prompt += "If you are unsure for the category bucket, put it in Miscellaneous category which means"
-            sbi_prompt += "that you will ask me for the category. You will be given a list of transactions"
-            sbi_prompt += 'and each transaction contains 3 values - uuid, description put up on splitwise'
-            sbi_prompt += 'and amount. Here are the transactions -\n'
-            sbi_prompt += f"{sbi_message}"
-            sbi_prompt += 'Please respond in the provided format only with uuid, category, and a one liner explanation'
-            sbi_prompt += 'Bucket name which is category should only be one of the 8 buckets name provided and nothing else. Be careful as the bucket name should be consistent out of given buckets and nothing else'
-            sbi_prompt += "for why you categorized this into that specific bucket. I want only this in response and nothing"
-            sbi_prompt += "else and no other prefillers or context setting information."
+            base_sbi_prompt += "If you are unsure for the category bucket, put it in Miscellaneous category which means"
+            base_sbi_prompt += "that you will ask me for the category. You will be given a list of transactions"
+            base_sbi_prompt += 'and each transaction contains 3 values - uuid, description put up on splitwise'
+            base_sbi_prompt += 'and amount. Here are the transactions -\n'
+            base_sbi_prompt += f"{sbi_message}"
+            base_sbi_prompt += 'Please respond in the provided format only with uuid, category, and a one liner explanation'
+            base_sbi_prompt += 'Bucket name which is category should only be one of the 8 buckets name provided and nothing else. Be careful as the bucket name should be consistent out of given buckets and nothing else'
+            base_sbi_prompt += "for why you categorized this into that specific bucket. I want only this in response and nothing"
+            base_sbi_prompt += "else and no other prefillers or context setting information."
 
+            sbi_prompt = add_prompt_variation(base_sbi_prompt)
             messages = [{"role":"system","content":system_prompt},{"role":"user","content":sbi_prompt}]
-            response = gemini.beta.chat.completions.parse(model="gemini-2.5-flash", messages=messages, response_format=expenses)
+            response = openai_client.beta.chat.completions.parse(model="gpt-4o", messages=messages, response_format=expenses)
 
             for expense in response.choices[0].message.parsed.response:
                 sbi.loc[(sbi["uuid"] == expense.uuid),"Category"] = expense.category
@@ -807,6 +820,32 @@ def update_absolute_truth_incremental(transaction_date: str, category: str, amou
     except Exception as e:
         print(f"Error updating ABSOLUTE_TRUTH incrementally: {str(e)}")
 
+def calculate_historical_averages():
+    """Calculate historical averages for all categories from ABSOLUTE_TRUTH.xlsx"""
+    absolute_truth = load_absolute_truth()
+    
+    if len(absolute_truth) == 0:
+        return {}
+    
+    # Define all categories including Total
+    categories = ["Rent and Mandatory", "Food and Groceries", "Transport", "Services", "Travel", "Shopping", "Sports", "Miscellaneous", "Total"]
+    averages = {}
+    
+    for category in categories:
+        if category in absolute_truth.columns:
+            # Calculate average across all months, excluding zero values for more meaningful averages
+            category_data = absolute_truth[category]
+            non_zero_data = category_data[category_data > 0]
+            
+            if len(non_zero_data) > 0:
+                averages[category] = float(non_zero_data.mean())
+            else:
+                averages[category] = 0.0
+        else:
+            averages[category] = 0.0
+    
+    return averages
+
 def extract_monthly_data():
     """Extract monthly summaries from ABSOLUTE_TRUTH (monthly summary file) for history population"""
     absolute_truth = load_absolute_truth()
@@ -883,24 +922,26 @@ async def decline_transaction(transaction_uuid: str):
 
 @app.get("/api/historical-data")
 async def get_historical_data():
-    """Get historical monthly data from ABSOLUTE_TRUTH"""
+    """Get historical monthly data from ABSOLUTE_TRUTH with averages"""
     try:
         monthly_data = extract_monthly_data()
+        averages = calculate_historical_averages()
         return {
             "status": "success", 
-            "historical_data": monthly_data
+            "historical_data": monthly_data,
+            "averages": averages
         }
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"Error loading historical data: {str(e)}")
 
 @app.get("/api/current-month-data")
 async def get_current_month_data():
-    """Get current month summary data from ABSOLUTE_TRUTH.xlsx"""
+    """Get current month summary data from ABSOLUTE_TRUTH.xlsx with averages"""
     try:
         absolute_truth = load_absolute_truth()
         
         if len(absolute_truth) == 0:
-            return {"status": "success", "transactions": []}
+            return {"status": "success", "transactions": [], "averages": {}}
         
         # Get current month string
         current_date = pd.to_datetime(CURRENT_DATE, dayfirst=True)
@@ -909,8 +950,11 @@ async def get_current_month_data():
         # Find current month data
         current_month_data = absolute_truth[absolute_truth['Month'] == current_month_str]
         
+        # Calculate averages
+        averages = calculate_historical_averages()
+        
         if len(current_month_data) == 0:
-            return {"status": "success", "transactions": []}
+            return {"status": "success", "transactions": [], "averages": averages}
         
         # Convert to format expected by frontend (category summaries)
         transactions_summary = []
@@ -925,7 +969,8 @@ async def get_current_month_data():
         
         return {
             "status": "success",
-            "transactions": transactions_summary
+            "transactions": transactions_summary,
+            "averages": averages
         }
     
     except Exception as e:
@@ -962,7 +1007,7 @@ async def process_receipt(receipt_image: UploadFile = File(...)):
             }
         
         # Validate file type
-        allowed_extensions = {'.jpg', '.jpeg', '.png', '.gif', '.bmp', '.tiff', '.webp'}
+        allowed_extensions = {'.jpg', '.jpeg', '.png', '.gif', '.bmp', '.tiff', '.webp', '.pdf', '.doc', '.docx', '.txt', '.rtf'}
         file_extension = os.path.splitext(receipt_image.filename)[1].lower()
         
         if file_extension not in allowed_extensions:
@@ -1011,47 +1056,171 @@ async def process_receipt(receipt_image: UploadFile = File(...)):
         with open(receipt_path, "wb") as f:
             f.write(file_content)
         
-        # Validate and open image with PIL
-        try:
-            image = Image.open(receipt_path)
-            # Verify it's actually an image
-            image.verify()
-            # Reopen for processing (verify closes the image)
-            image = Image.open(receipt_path)
-                
-        except Exception as e:
-            print(f"Image validation failed: {e}")
-            fallback = create_fallback_transaction()
-            fallback["Description"] = f"Invalid image file - {str(e)}"
-            return {
-                "status": "success",
-                "message": "Invalid image - using fallback", 
-                "transactions": [fallback],
-                "total_transactions": 1
-            }
+        # Validate image files only (not documents)
+        if file_extension in ['.jpg', '.jpeg', '.png', '.gif', '.bmp', '.tiff', '.webp']:
+            try:
+                image = Image.open(receipt_path)
+                # Verify it's actually an image
+                image.verify()
+                # Reopen for processing (verify closes the image)
+                image = Image.open(receipt_path)
+                    
+            except Exception as e:
+                print(f"Image validation failed: {e}")
+                fallback = create_fallback_transaction()
+                fallback["Description"] = f"Invalid image file - {str(e)}"
+                return {
+                    "status": "success",
+                    "message": "Invalid image - using fallback", 
+                    "transactions": [fallback],
+                    "total_transactions": 1
+                }
         
         # Construct the prompt for receipt processing
-        prompt = "Help me pull in the relevant information from the receipt - these are the things i want - Category, Amount, Description, Explanation"
-        prompt += "Category - Should be one out of Rent and Mandatory, Food and Groceries, Transport (for intra city), Services, Travel (inter city), Shopping, Sports, Miscellaneous (If not in any of these)"
-        prompt += "Date - Extract the transaction date from the receipt. Return it in DD/MM/YYYY format (example: 26/05/2016). If you see formats like M/D/YYYY or MM/DD/YYYY, convert them properly to DD/MM/YYYY. Be careful about month/day order - look for context clues like if day > 12 then it's likely DD/MM format, otherwise use common sense based on receipt region."
-        prompt += "Amount - should be final amount including taxes and all, check carefully for amount as there are various types of amount and taxes and discount - only fetch the final amount that had to be paid according to the receipt."
-        prompt += "Description - All the other details related to the business/store with these fields - Business_name, Address, Phone_number, Currency (standard currency acronyms like USD, INR etc. for the original amount currency as in receipt), Items_ordered (list of items), Others (Others would include details like - Business identification number if present, who served, Number of guests, everything in this should be in the format like - GST: {gst}, business_email: {email}) - Put none in Name, Address, Phone_number, Date if any of these are not present"
-        prompt += "Explanation - why did you think of assigning the expense a particular category"
-        prompt += "If any of the information fields is not present or unreadable - please return None for that field instead of not returning or sending random values (for amount send 0 if not extractable), for example if the image is unreadable or not a receipt, return 0 for amount and none for every other field"
+        base_receipt_prompt = """You are an expense categorization assistant for Ishaan, who lives in Gurgaon and works a regular job. Help me extract relevant information from this receipt/document and categorize it into the appropriate expense bucket.
+**Your Task:** Extract Category, Date, Amount, Description, and Explanation from the receipt/document with high accuracy.
+
+**Critical Rules:**
+1. If unsure between categories, always use "Miscellaneous" category
+2. Don't fully trust auto-tags or store categories - use context clues
+
+**EXPENSE CATEGORIES (Choose exactly ONE):**
+
+**Bucket 1: Rent and Mandatory**
+- Rent payments
+- Electricity bills, garbage costs
+- House help salary payments
+- WiFi/Internet bills (sometimes 3-month payments)
+- Medicines and healthcare items
+
+**Bucket 2: Food and Groceries**
+- Food delivery
+- Quick commerce
+- Groceries, vegetables, fruits from any store
+- Household items (cleaning supplies, toiletries)
+- Restaurant dining, cafe visits
+
+**Bucket 3: Transport**
+- Fuel
+- Cab services
+- Bike maintenance and repairs
+- NOT for intercity travel
+
+**Bucket 4: Services**
+- Subscriptions: Netflix, Spotify, Amazon Prime
+- Mobile recharge: Jio sim recharge
+- Personal services: haircuts 
+- Bike servicing and maintenance
+- Professional services, consultations
+
+**Bucket 5: Travel**
+- Out of city travel
+- Hotels, flights, train tickets
+- Travel-related auto/moto to/from travel points
+
+**Bucket 6: Shopping**
+- Personal purchases: clothes, accessories
+- Electronics: gadgets, phone accessories
+- Online shopping: Amazon, Myntra, Flipkart
+- Personal items bought out of personal choice
+
+**Bucket 7: Sports**
+- Gym membership and payments
+- Badminton court bookings
+- Sports equipment purchases
+- Physical activity related expenses
+
+**Bucket 8: Miscellaneous**
+- Special occasions, gifts, donations
+- Uncertain transactions requiring manual review
+- Mixed categories that don't clearly fit above
+- Default choice when confused
+
+**EXTRACTION REQUIREMENTS:**
+**Date:** Extract in DD/MM/YYYY format (e.g., 26/05/2024)
+- Convert from other formats appropriately
+- Use transaction date, not print date
+
+**Amount:** Extract final total amount paid (after all taxes, discounts)
+- Include tips if applicable
+- Use primary currency amount
+
+**Description Fields:**
+- Business_name: Exact business/store name from receipt
+- Address: Full address if available, otherwise "None"
+- Phone_number: Contact number if present, otherwise "None"
+- Currency: Standard currency code (INR, USD, EUR, etc.)
+- Items_ordered: List of main items purchased
+- Others: Additional details (GST: {number}, Server: {name}, Table: {number}, etc.)
+
+**Explanation:** Provide 1-2 sentences explaining why you chose that specific category, especially for complex or mixed receipts.
+
+**Error Handling:**
+- Missing/unclear information → Return "None" for that field
+- Cannot determine amount → Return 0
+- Not a receipt/invoice → Return 0 for amount, None for other fields
+- Corrupted/unreadable document → Use fallback values
+
+Remember: When in doubt, always choose "Miscellaneous" category rather than guessing wrong!"""
         
-        # Process with Gemini Vision with robust error handling
+        prompt = add_prompt_variation(base_receipt_prompt)
+        
+        # Process with OpenAI GPT-4o with robust error handling
         try:
-            response = gemini_client.models.generate_content(
-                        model="gemini-2.5-pro",
-                        contents=[image, prompt],
-                        config={
-                            "response_mime_type": "application/json",
-                            "response_schema": receipt_expense,
-                        },
-            )
+            if file_extension in ['.pdf', '.doc', '.docx', '.txt', '.rtf']:
+                # Handle document files using file upload API
+                file = openai_client.files.create(
+                    file=open(receipt_path, "rb"),
+                    purpose="user_data"
+                )
+                
+                response = openai_client.beta.chat.completions.parse(
+                    model="gpt-4o",
+                    messages=[{
+                        "role": "user",
+                        "content": [
+                            {"type": "text", "text": prompt},
+                            {
+                                "type": "file",
+                                "file": {
+                                    "file_id": file.id,
+                                }
+                            }
+                        ]
+                    }],
+                    response_format=receipt_expense,
+                    max_tokens=500
+                )
+            else:
+                # Handle image files using base64 encoding for Vision API
+                def image_to_base64(image_path: str) -> str:
+                    with open(image_path, "rb") as image_file:
+                        return base64.b64encode(image_file.read()).decode('utf-8')
+                
+                base64_image = image_to_base64(receipt_path)
+                
+                response = openai_client.beta.chat.completions.parse(
+                    model="gpt-4o",
+                    messages=[
+                        {
+                            "role": "user",
+                            "content": [
+                                {"type": "text", "text": prompt},
+                                {
+                                    "type": "image_url",
+                                    "image_url": {
+                                        "url": f"data:image/jpeg;base64,{base64_image}"
+                                    }
+                                }
+                            ]
+                        }
+                    ],
+                    response_format=receipt_expense,
+                    max_tokens=500
+                )
             
             # Validate AI response exists
-            if not response or not hasattr(response, 'parsed') or not response.parsed:
+            if not response or not response.choices or not response.choices[0].message.parsed:
                 print("AI response is empty or invalid")
                 raise Exception("Empty AI response")
                 
@@ -1069,9 +1238,8 @@ async def process_receipt(receipt_image: UploadFile = File(...)):
         # Debug: Print the raw AI response
         print("=== DEBUG: Raw AI Response ===")
         print(f"Full response: {response}")
-        print(f"Response text: {response.text}")
-        print(f"Parsed response: {response.parsed}")
-        print(f"Date from AI: '{response.parsed.Date}' (type: {type(response.parsed.Date)})")
+        print(f"Parsed response: {response.choices[0].message.parsed}")
+        print(f"Date from AI: '{response.choices[0].message.parsed.Date}' (type: {type(response.choices[0].message.parsed.Date)})")
         print("===============================")
                         
         # Get today's date
@@ -1083,7 +1251,7 @@ async def process_receipt(receipt_image: UploadFile = File(...)):
         
         # Extract Category with fallback
         try:
-            category = getattr(response.parsed, 'Category', None)
+            category = getattr(response.choices[0].message.parsed, 'Category', None)
             if not category or category.lower() in ('none', 'null', ''):
                 category = "Miscellaneous"
             receipt_transaction.loc[0,"Category"] = category
@@ -1092,7 +1260,7 @@ async def process_receipt(receipt_image: UploadFile = File(...)):
         
         # Parse date with multiple fallback formats
         parsed_date = None
-        date_str = response.parsed.Date
+        date_str = response.choices[0].message.parsed.Date
         
         print(f"=== DEBUG: Date Parsing ===")
         print(f"Original date_str: '{date_str}' (type: {type(date_str)})")
@@ -1138,7 +1306,7 @@ async def process_receipt(receipt_image: UploadFile = File(...)):
         
         # Extract Amount with fallback
         try:
-            amount = getattr(response.parsed, 'Amount', None)
+            amount = getattr(response.choices[0].message.parsed, 'Amount', None)
             if amount is None or amount == '' or str(amount).lower() in ('none', 'null', 'n/a', 'free', 'tbd'):
                 amount = 0.0
             else:
@@ -1150,7 +1318,7 @@ async def process_receipt(receipt_image: UploadFile = File(...)):
         
         # Extract Description with robust fallback handling
         try:
-            desc_obj = getattr(response.parsed, 'Description', None)
+            desc_obj = getattr(response.choices[0].message.parsed, 'Description', None)
             if desc_obj:
                 business_name = getattr(desc_obj, 'Business_name', 'None') or 'None'
                 address = getattr(desc_obj, 'Address', 'None') or 'None'
@@ -1169,7 +1337,7 @@ async def process_receipt(receipt_image: UploadFile = File(...)):
         
         # Extract Explanation with fallback
         try:
-            explanation = getattr(response.parsed, 'Explanation', None)
+            explanation = getattr(response.choices[0].message.parsed, 'Explanation', None)
             if not explanation or str(explanation).lower() in ('none', 'null', ''):
                 explanation = "API categorization - manual review recommended"
             receipt_transaction.loc[0,"Explanation"] = explanation
@@ -1179,12 +1347,12 @@ async def process_receipt(receipt_image: UploadFile = File(...)):
         receipt_transaction.loc[0,"Comments"] = ""
         
         # Handle currency conversion if not INR
-        original_amount = response.parsed.Amount
+        original_amount = response.choices[0].message.parsed.Amount
         original_currency = desc_obj.Currency
         
         if original_currency.upper() != 'INR':
             # Get exchange rate for the transaction date
-            exchange_rate = get_currency_conversion_rate(original_currency, response.parsed.Date)
+            exchange_rate = get_currency_conversion_rate(original_currency, response.choices[0].message.parsed.Date)
             converted_amount = original_amount * exchange_rate
             
             # Update the amount to INR
@@ -1266,6 +1434,154 @@ async def process_receipt(receipt_image: UploadFile = File(...)):
             "transactions": [fallback],
             "total_transactions": 1
         }
+
+# Global chat session storage (in production, use Redis or database)
+chat_sessions = {}
+
+@app.post("/api/chat-expenses")
+async def chat_expenses(request_data: dict):
+    """
+    Process expense-related questions using Gemini 2.5 Pro with conversation context and expense data
+    """
+    try:
+        user_query = request_data.get('query', '')
+        session_id = request_data.get('session_id', 'default')  # Frontend can generate unique session ID
+        
+        if not user_query.strip():
+            return {"status": "error", "response": "Please provide a question about your expenses."}
+        
+        # Initialize or get existing chat session
+        if session_id not in chat_sessions:
+            chat_sessions[session_id] = {
+                "messages": [],
+                "context_loaded": False,
+                "expense_data": None
+            }
+        
+        session = chat_sessions[session_id]
+        
+        # Load expense data only once per session for efficiency
+        if not session["context_loaded"]:
+            transactions_all = load_transactions_all()
+            absolute_truth = load_absolute_truth()
+            
+            # Prepare context data for the AI
+            context_data = ""
+            
+            # Add Transactions_all context (individual transaction details)
+            if len(transactions_all) > 0:
+                context_data += "=== INDIVIDUAL TRANSACTIONS DATA ===\n"
+                context_data += f"Total approved transactions: {len(transactions_all)}\n"
+                context_data += "Sample of recent transactions:\n"
+                # Get last 50 transactions for context
+                recent_transactions = transactions_all.tail(50) if len(transactions_all) > 50 else transactions_all
+                for _, row in recent_transactions.iterrows():
+                    context_data += f"Date: {row['Date']}, Category: {row['Category']}, Amount: ₹{row['Amount']}, Description: {row['Description']}, Source: {row['source']}\n"
+                context_data += "\n"
+            
+            # Add ABSOLUTE_TRUTH context (monthly summaries)
+            if len(absolute_truth) > 0:
+                context_data += "=== MONTHLY SUMMARIES DATA ===\n"
+                context_data += f"Total months recorded: {len(absolute_truth)}\n"
+                context_data += "Monthly breakdown:\n"
+                for _, row in absolute_truth.iterrows():
+                    month_total = row.get('Total', 0)
+                    context_data += f"Month: {row['Month']}, Total: ₹{month_total}"
+                    # Add category breakdowns
+                    categories = ["Rent and Mandatory", "Food and Groceries", "Transport", "Services", "Travel", "Shopping", "Sports", "Miscellaneous"]
+                    category_details = []
+                    for cat in categories:
+                        if cat in row and pd.notna(row[cat]) and row[cat] > 0:
+                            category_details.append(f"{cat}: ₹{row[cat]}")
+                    if category_details:
+                        context_data += f" ({', '.join(category_details)})"
+                    context_data += "\n"
+                context_data += "\n"
+            
+            # Store context data in session
+            session["expense_data"] = context_data
+            session["context_loaded"] = True
+            
+            # Add system message with context (only once per session)
+            system_message = f"""You are an intelligent expense analysis assistant for Ishaan's personal finances. 
+
+**EXPENSE DATA CONTEXT:**
+{context_data}
+
+**CATEGORIES EXPLAINED:**
+- Rent and Mandatory: Rent, electricity, garbage, house help, WiFi
+- Food and Groceries: Food delivery, groceries, medicines, household items  
+- Transport: Local transport, fuel, uber, metro (within city)
+- Services: Subscriptions, recharges, haircuts, bike servicing
+- Travel: Out-of-city travel, hometown visits, vacation
+- Shopping: Personal purchases, clothes, gadgets, accessories
+- Sports: Gym, badminton, physical activities
+- Miscellaneous: Uncertain transactions, special occasions
+
+**CURRENT DATE:** {pd.to_datetime(CURRENT_DATE, dayfirst=True).strftime('%B %d, %Y')}
+
+**CONVERSATION GUIDELINES:**
+1. Maintain conversation context across multiple questions
+2. Reference previous parts of the conversation when relevant
+3. Provide specific amounts, dates, and insights from the data
+4. Be conversational and helpful
+5. For recent periods, use individual transaction data
+6. For monthly patterns, use monthly summary data
+7. Format amounts as ₹X,XXX for readability
+8. If you need clarification, ask follow-up questions
+9. Keep responses concise but informative"""
+
+            session["messages"].append({"role": "system", "content": system_message})
+        
+        # Add user message to conversation history
+        session["messages"].append({"role": "user", "content": user_query})
+        
+        # Create prompt with conversation context (but add variation to prevent caching)
+        conversation_messages = session["messages"].copy()
+        
+        # Add prompt variation to the latest user message to prevent Gemini caching
+        if conversation_messages:
+            last_user_msg = conversation_messages[-1]["content"]
+            varied_msg = add_prompt_variation(last_user_msg)
+            conversation_messages[-1]["content"] = varied_msg
+        
+        # Call OpenAI GPT-4o with full conversation context
+        response = openai_client.chat.completions.create(
+            model="gpt-4o", 
+            messages=conversation_messages,
+            max_tokens=500,
+            temperature=0.3  # Lower temperature for more factual responses
+        )
+        
+        ai_response = response.choices[0].message.content.strip()
+        
+        # Add AI response to conversation history
+        session["messages"].append({"role": "assistant", "content": ai_response})
+        
+        # Limit conversation history to last 20 messages to prevent token limit issues
+        if len(session["messages"]) > 21:  # 1 system + 20 conversation messages
+            session["messages"] = session["messages"][:1] + session["messages"][-20:]
+        
+        return {
+            "status": "success",
+            "response": ai_response,
+            "session_id": session_id
+        }
+        
+    except Exception as e:
+        print(f"Chat error: {e}")
+        return {
+            "status": "error", 
+            "response": f"Sorry, I encountered an error while analyzing your expenses. Please try again.",
+            "session_id": session_id
+        }
+
+@app.delete("/api/chat-expenses/{session_id}")
+async def clear_chat_session(session_id: str):
+    """Clear a specific chat session"""
+    if session_id in chat_sessions:
+        del chat_sessions[session_id]
+    return {"status": "success", "message": "Chat session cleared"}
 
 @app.get("/api/health")
 async def health_check():

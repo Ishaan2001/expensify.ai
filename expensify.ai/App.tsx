@@ -1,11 +1,12 @@
 import React, { useState, useEffect, useMemo, useRef } from 'react';
-import { Transaction, CategorizedExpense, HistoricalData, ExpenseCategory } from './types';
+import { Transaction, CategorizedExpense, HistoricalData, ExpenseCategory, CategoryAverages } from './types';
 // import { parseExcelFile } from './services/fileParser'; // No longer needed
 import { CATEGORIES } from './constants';
 import WaterfallChart from './components/WaterfallChart';
 import TransactionCard from './components/TransactionCard';
 import TransactionModal from './components/TransactionModal';
 import Navbar from './components/Navbar';
+import ExpensesChatbot from './components/ExpensesChatbot';
 import { UploadIcon } from './constants';
 import { useSwipeable } from 'react-swipeable';
 
@@ -36,6 +37,7 @@ const App: React.FC = () => {
     const [pendingTransactions, setPendingTransactions] = useState<Transaction[]>([]);
     const [currentMonthData, setCurrentMonthData] = useState<CategorizedExpense[]>([]);
     const [historicalData, setHistoricalData] = useState<HistoricalData>(MOCK_HISTORY);
+    const [averages, setAverages] = useState<CategoryAverages>({});
     const [lastModified, setLastModified] = useState<Date | null>(null);
     const [isLoading, setIsLoading] = useState(false);
     const [error, setError] = useState<string | null>(null);
@@ -64,8 +66,9 @@ const App: React.FC = () => {
             const response = await fetch('http://localhost:8000/api/current-month-data');
             if (response.ok) {
                 const result = await response.json();
-                // Backend now returns category summaries directly
+                // Backend now returns category summaries directly with averages
                 setCurrentMonthData(result.transactions || []);
+                setAverages(result.averages || {});
             }
         } catch (err) {
             console.error('Failed to load current month data:', err);
@@ -78,6 +81,10 @@ const App: React.FC = () => {
             if (response.ok) {
                 const result = await response.json();
                 setHistoricalData(result.historical_data);
+                // Update averages from historical data endpoint as well
+                if (result.averages) {
+                    setAverages(result.averages);
+                }
             }
         } catch (err) {
             console.error('Failed to load historical data:', err);
@@ -94,8 +101,9 @@ const App: React.FC = () => {
         localStorage.setItem('pendingTransactions', JSON.stringify(pendingTransactions));
         localStorage.setItem('currentMonthData', JSON.stringify(currentMonthData));
         localStorage.setItem('historicalData', JSON.stringify(historicalData));
+        localStorage.setItem('averages', JSON.stringify(averages));
         if (lastModified) localStorage.setItem('lastModified', lastModified.toISOString());
-    }, [pendingTransactions, currentMonthData, historicalData, lastModified]);
+    }, [pendingTransactions, currentMonthData, historicalData, averages, lastModified]);
 
     const handleFileSelection = (fileType: 'paytm' | 'sbi' | 'splitwise', event: React.ChangeEvent<HTMLInputElement>) => {
         const file = event.target.files?.[0];
@@ -319,7 +327,7 @@ const App: React.FC = () => {
     const MainView = (
         <div className="space-y-6">
             {currentMonthChartData.length > 0 ? (
-                <WaterfallChart data={currentMonthChartData} title="Current Month Expenses" lastModified={lastModified} />
+                <WaterfallChart data={currentMonthChartData} title="Current Month Expenses" lastModified={lastModified} averages={averages} />
             ) : (
                 <div className="text-center py-10 bg-neutral-900 rounded-lg">
                     <p className="text-neutral-400">No approved transactions for this month yet.</p>
@@ -413,18 +421,18 @@ const App: React.FC = () => {
 
                         {/* Slide 2: Receipt Upload */}
                         <div className="w-full flex-shrink-0 space-y-4">
-                            <p className="text-sm text-neutral-400">Upload a receipt image for AI processing:</p>
+                            <p className="text-sm text-neutral-400">Upload receipts/documents (images, PDF, Word, text files) for AI processing:</p>
                             
                             <div className="space-y-3">
                                 <div>
-                                    <label className="block text-sm font-medium text-neutral-300 mb-1">Receipt Image</label>
+                                    <label className="block text-sm font-medium text-neutral-300 mb-1">Receipt/Document</label>
                                     <div className="relative">
                                         <input 
                                             type="file" 
                                             ref={receiptFileRef} 
                                             onChange={handleReceiptFileSelection}
                                             className="w-full text-sm text-neutral-300 file:mr-4 file:py-2 file:px-4 file:rounded file:border-0 file:text-sm file:font-semibold file:bg-orange-500 file:text-white hover:file:bg-orange-600" 
-                                            accept="image/*"
+                                            accept="image/*,.pdf,.doc,.docx,.txt,.rtf"
                                         />
                                         {receiptFile && <p className="text-xs text-green-400 mt-1">✓ {receiptFile.name}</p>}
                                     </div>
@@ -433,11 +441,32 @@ const App: React.FC = () => {
                                 {receiptFile && (
                                     <div className="bg-neutral-800 p-3 rounded">
                                         <p className="text-xs text-neutral-400 mb-2">Preview:</p>
-                                        <img 
-                                            src={URL.createObjectURL(receiptFile)} 
-                                            alt="Receipt preview" 
-                                            className="max-w-full h-40 object-contain rounded"
-                                        />
+                                        {receiptFile.type.startsWith('image/') ? (
+                                            <img 
+                                                src={URL.createObjectURL(receiptFile)} 
+                                                alt="Receipt preview" 
+                                                className="max-w-full h-40 object-contain rounded"
+                                            />
+                                        ) : (
+                                            <div className="flex items-center space-x-2">
+                                                <div className="w-12 h-12 rounded flex items-center justify-center text-white text-xs font-bold" 
+                                                     style={{
+                                                         backgroundColor: 
+                                                             receiptFile.type === 'application/pdf' ? '#dc2626' :
+                                                             receiptFile.type.includes('word') || receiptFile.name.endsWith('.doc') || receiptFile.name.endsWith('.docx') ? '#2563eb' :
+                                                             receiptFile.type === 'text/plain' || receiptFile.name.endsWith('.txt') ? '#059669' :
+                                                             receiptFile.name.endsWith('.rtf') ? '#7c3aed' :
+                                                             '#6b7280'
+                                                     }}>
+                                                    {receiptFile.type === 'application/pdf' ? 'PDF' :
+                                                     receiptFile.type.includes('word') || receiptFile.name.endsWith('.doc') || receiptFile.name.endsWith('.docx') ? 'DOC' :
+                                                     receiptFile.type === 'text/plain' || receiptFile.name.endsWith('.txt') ? 'TXT' :
+                                                     receiptFile.name.endsWith('.rtf') ? 'RTF' :
+                                                     'DOC'}
+                                                </div>
+                                                <p className="text-sm text-neutral-300">{receiptFile.name}</p>
+                                            </div>
+                                        )}
                                     </div>
                                 )}
                             </div>
@@ -491,12 +520,15 @@ const App: React.FC = () => {
                 </select>
             </div>
             {historyChartData.length > 0 ? (
-                 <WaterfallChart data={historyChartData} title={`${selectedHistoryMonth} Expenses`} />
+                 <WaterfallChart data={historyChartData} title={`${selectedHistoryMonth} Expenses`} averages={averages} />
             ) : (
                 <div className="text-center py-10 bg-neutral-900 rounded-lg">
                     <p className="text-neutral-400">No data available for this month.</p>
                 </div>
             )}
+            
+            {/* Expenses Chat Assistant */}
+            <ExpensesChatbot />
         </div>
     );
 
